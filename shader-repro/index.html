@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>WebGL / ANGLE→Metal shader repro</title>
+<style>
+  html,body { margin:0; font:16px -apple-system,system-ui,sans-serif; }
+  #banner { padding:20px; font-size:22px; font-weight:700; color:#fff; }
+  .pass { background:#137333; } .fail { background:#c5221f; } .wait { background:#8a6d00; }
+  #meta { padding:12px 20px; background:#f1f3f4; white-space:pre-wrap; word-break:break-word; }
+  pre { padding:12px 20px; margin:0; white-space:pre-wrap; word-break:break-word;
+        border-top:1px solid #ddd; font:12px ui-monospace,Menlo,monospace; }
+  h3 { margin:16px 20px 4px; }
+</style>
+</head>
+<body>
+<div id="banner" class="wait">Running…</div>
+<div id="meta"></div>
+<h3>Program link / shader info log</h3><pre id="log"></pre>
+<h3>Step-by-step</h3><pre id="steps"></pre>
+<canvas id="c" width="8" height="8" style="display:none"></canvas>
+
+<script>
+const banner = document.getElementById('banner');
+const metaEl = document.getElementById('meta');
+const logEl  = document.getElementById('log');
+const stepsEl= document.getElementById('steps');
+const steps = [];
+const step = m => { steps.push(m); stepsEl.textContent = steps.join('\n'); console.log(m); };
+
+// Vertex shader: trivial full-screen triangle.
+const VS = `#version 300 es
+precision highp float;
+in vec2 aPos;
+void main() { gl_Position = vec4(aPos, 0.0, 1.0); }`;
+
+// Fragment shader: pre-increment of an integer-vector component, which some
+// WebGL→Metal (ANGLE) implementations translate in a way the Metal compiler rejects
+// ("could not bind ... __metal_generic int"). Seeded from gl_FragCoord + uniforms so
+// nothing is constant-folded away.
+const FS = `#version 300 es
+precision highp float;
+precision highp int;
+uniform int uSeed;
+uniform int uIdx;
+out vec4 fragColor;
+void main() {
+    ivec4 coords = ivec4(int(gl_FragCoord.x), int(gl_FragCoord.y), uSeed, uSeed);
+    int a = ++coords.w;          // -> ANGLE_swizzle_ref(coords, 3u), preIncrementInt
+    int b = ++coords.z;          // -> ANGLE_swizzle_ref(coords, 2u), preIncrementInt
+    int c = ++coords[uIdx];      // dynamic-index pre-increment (forces the reference path)
+    if (a < 25 && b < 25) { c += 1; }
+    int s = a + b + c + coords.x + coords.y;
+    fragColor = vec4(float(s & 255) / 255.0, float(uSeed & 255) / 255.0, 0.0, 1.0);
+}`;
+
+function fail(msg) { banner.className = 'fail'; banner.textContent = 'FAIL — ' + msg; }
+function pass(msg) { banner.className = 'pass'; banner.textContent = 'PASS — ' + msg; }
+
+try {
+  const gl = document.getElementById('c').getContext('webgl2');
+  if (!gl) { fail('no WebGL2 context'); throw new Error('no webgl2'); }
+
+  const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+  metaEl.textContent =
+    'UA: ' + navigator.userAgent + '\n' +
+    'GL_VERSION: ' + gl.getParameter(gl.VERSION) + '\n' +
+    'RENDERER: ' + (dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)) + '\n' +
+    'VENDOR: '   + (dbg ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL)   : gl.getParameter(gl.VENDOR));
+
+  function compile(type, src, name) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src); gl.compileShader(sh);
+    const ok = gl.getShaderParameter(sh, gl.COMPILE_STATUS);
+    const info = gl.getShaderInfoLog(sh) || '';
+    step(name + ' COMPILE_STATUS = ' + ok + (info ? ('\n  ' + info.trim().replace(/\n/g,'\n  ')) : ''));
+    if (info) logEl.textContent += '[' + name + ' compile]\n' + info + '\n';
+    return { sh, ok, info };
+  }
+
+  const vs = compile(gl.VERTEX_SHADER, VS, 'vertex');
+  const fs = compile(gl.FRAGMENT_SHADER, FS, 'fragment');
+
+  const prog = gl.createProgram();
+  gl.attachShader(prog, vs.sh); gl.attachShader(prog, fs.sh);
+  gl.linkProgram(prog);
+  const linkOk = gl.getProgramParameter(prog, gl.LINK_STATUS);
+  const linkInfo = gl.getProgramInfoLog(prog) || '';
+  step('program LINK_STATUS = ' + linkOk);
+  if (linkInfo) logEl.textContent += '[program link]\n' + linkInfo + '\n';
+
+  // Force ANGLE to realize the Metal pipeline (some errors only surface at first use/draw).
+  let drawErr = 0;
+  if (linkOk) {
+    gl.useProgram(prog);
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+    const loc = gl.getAttribLocation(prog, 'aPos');
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    gl.uniform1i(gl.getUniformLocation(prog, 'uSeed'), 7);
+    gl.uniform1i(gl.getUniformLocation(prog, 'uIdx'), 3);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    drawErr = gl.getError();
+    step('draw gl.getError() = 0x' + drawErr.toString(16));
+  }
+
+  const infoBlob = (vs.info + fs.info + linkInfo).toLowerCase();
+  const looksLikeMetalError = /could not bind|msl|metal|__metal_generic|link.*shader|createmslshaderlib/.test(infoBlob);
+
+  if (!vs.ok || !fs.ok) fail('shader COMPILE failed (see logs)');
+  else if (!linkOk)     fail('program LINK failed — ' + (looksLikeMetalError ? 'MSL/Metal error present' : 'see log'));
+  else if (drawErr)     fail('draw error 0x' + drawErr.toString(16) + (looksLikeMetalError ? ' (MSL/Metal error present)' : ''));
+  else                  pass('shader compiled, linked, and drew with no error');
+} catch (e) {
+  if (banner.className.indexOf('fail') < 0) fail('exception: ' + e.message);
+  logEl.textContent += '\n[exception]\n' + (e && e.stack ? e.stack : e) + '\n';
+}
+</script>
+</body>
+</html>
